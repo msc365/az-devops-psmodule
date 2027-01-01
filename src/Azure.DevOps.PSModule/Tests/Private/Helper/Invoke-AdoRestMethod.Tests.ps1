@@ -112,6 +112,57 @@ Describe 'Invoke-AdoRestMethod' -Tag 'Private' {
                 }
             }
         }
+
+        It 'retains request-body output when verbose logging is enabled' {
+            InModuleScope Azure.DevOps.PSModule {
+                $verboseOutput = Invoke-AdoRestMethod -Uri 'https://dev.azure.com/org/_apis/test' -Version '7.1' `
+                    -Method POST -Body @{ name = 'diagnostic-marker' } -Verbose 4>&1 |
+                    Where-Object { $_ -is [System.Management.Automation.VerboseRecord] }
+                ($verboseOutput | Out-String) | Should -Match 'diagnostic-marker'
+            }
+        }
+
+        It 'serializes a single item as an array when requested' {
+            InModuleScope Azure.DevOps.PSModule {
+                $item = [PSCustomObject]@{ approvalId = 'id'; status = 'approved' }
+                Invoke-AdoRestMethod -Uri 'https://dev.azure.com/org/project/_apis/pipelines/approvals' -Version '7.1' -Method PATCH -Body @($item) -BodyAsArray
+                Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter {
+                    $decoded = ConvertFrom-Json -InputObject $Body -AsHashtable -NoEnumerate
+                    $decoded -is [array] -and $decoded.Count -eq 1 -and $decoded[0].approvalId -eq 'id'
+                }
+            }
+        }
+
+        It 'serializes multiple items as a single JSON array' {
+            InModuleScope Azure.DevOps.PSModule {
+                $items = @([PSCustomObject]@{ id = 1 }, [PSCustomObject]@{ id = 2 })
+                Invoke-AdoRestMethod -Uri 'https://dev.azure.com/org/project/_apis/pipelines/checks/queryconfigurations' -Version '7.1' -Method POST -Body $items -BodyAsArray
+                Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter {
+                    $decoded = ConvertFrom-Json -InputObject $Body -AsHashtable -NoEnumerate
+                    $decoded -is [array] -and $decoded.Count -eq 2 -and $decoded[1].id -eq 2
+                }
+            }
+        }
+
+        It 'serializes an empty array without turning it into null' {
+            InModuleScope Azure.DevOps.PSModule {
+                Invoke-AdoRestMethod -Uri 'https://dev.azure.com/org/project/_apis/checks' -Version '7.1' -Method POST -Body @() -BodyAsArray
+                Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter {
+                    $decoded = ConvertFrom-Json -InputObject $Body -AsHashtable -NoEnumerate
+                    $decoded -is [array] -and $decoded.Count -eq 0
+                }
+            }
+        }
+
+        It 'preserves single-object JSON for existing callers' {
+            InModuleScope Azure.DevOps.PSModule {
+                Invoke-AdoRestMethod -Uri 'https://dev.azure.com/org/project/_apis/checks' -Version '7.1' -Method POST -Body @{ id = 1 }
+                Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter {
+                    $decoded = ConvertFrom-Json -InputObject $Body -AsHashtable -NoEnumerate
+                    $decoded -is [System.Collections.IDictionary] -and $decoded.id -eq 1
+                }
+            }
+        }
     }
 
     Context 'Authentication Header Management' {
@@ -344,6 +395,184 @@ Describe 'Invoke-AdoRestMethod' -Tag 'Private' {
 
                 # Act & Assert
                 { Invoke-AdoRestMethod -Uri $mockUri -Version $mockVersion -Method GET } | Should -Throw
+            }
+        }
+    }
+
+    Context 'Retry and Paging' {
+        BeforeEach {
+            InModuleScope Azure.DevOps.PSModule {
+                Mock Start-Sleep { }
+                Mock New-AdoAuthHeader { }
+
+                $script:header = @{ Authorization = 'Basic faketoken' }
+            }
+        }
+
+        It 'returns the raw response and appends the api-version when AllPages is not used' {
+            InModuleScope Azure.DevOps.PSModule {
+                Mock Invoke-RestMethod { [PSCustomObject]@{ count = 1; value = @('a') } }
+
+                $result = Invoke-AdoRestMethod -Uri 'https://dev.azure.com/contoso/_apis/projects' -Version '7.1' -QueryParameters '$top=5' -Method 'GET'
+
+                $result.count | Should -Be 1
+                Should -Invoke Invoke-RestMethod -Exactly 1 -Scope It -ParameterFilter {
+                    $Uri -eq 'https://dev.azure.com/contoso/_apis/projects?$top=5&api-version=7.1' -and
+                    $Headers.Authorization -eq 'Basic faketoken' -and
+                    $null -eq $ResponseHeadersVariable
+                }
+            }
+        }
+
+        It 'follows the x-ms-continuationtoken response header and returns the items of every page' {
+            InModuleScope Azure.DevOps.PSModule {
+                Mock Invoke-RestMethod {
+                    $token = if ($Uri -notmatch 'continuationToken=') { @('next+page=') } else { $null }
+
+                    foreach ($scope in 1..15) {
+                        try {
+                            $null = Get-Variable -Name $ResponseHeadersVariable -Scope $scope -ErrorAction Stop
+                            Set-Variable -Name $ResponseHeadersVariable -Scope $scope -Value @{ 'X-MS-ContinuationToken' = $token }
+                            break
+                        } catch {
+                            continue
+                        }
+                    }
+
+                    if ($Uri -notmatch 'continuationToken=') {
+                        [PSCustomObject]@{ count = 2; value = @('a', 'b') }
+                    } else {
+                        [PSCustomObject]@{ count = 1; value = @('c') }
+                    }
+                }
+
+                $result = @(Invoke-AdoRestMethod -Uri 'https://dev.azure.com/contoso/_apis/build/definitions' -Version '7.1' -Method 'GET' -AllPages)
+
+                $result | Should -Be @('a', 'b', 'c')
+                Should -Invoke Invoke-RestMethod -Exactly 2 -Scope It
+                Should -Invoke Invoke-RestMethod -Exactly 1 -Scope It -ParameterFilter {
+                    $Uri -eq 'https://dev.azure.com/contoso/_apis/build/definitions?api-version=7.1&continuationToken=next%2Bpage%3D'
+                }
+            }
+        }
+
+        It 'follows a continuationToken returned in the response body' {
+            InModuleScope Azure.DevOps.PSModule {
+                Mock Invoke-RestMethod {
+                    if ($Uri -notmatch 'continuationToken=') {
+                        [PSCustomObject]@{ value = @('a'); continuationToken = 'body-token' }
+                    } else {
+                        [PSCustomObject]@{ value = @('b') }
+                    }
+                }
+
+                $result = @(Invoke-AdoRestMethod -Uri 'https://vssps.dev.azure.com/contoso/_apis/graph/groups' -Version '7.1-preview.1' -Method 'GET' -AllPages)
+
+                $result | Should -Be @('a', 'b')
+                Should -Invoke Invoke-RestMethod -Exactly 1 -Scope It -ParameterFilter { $Uri -like '*&continuationToken=body-token' }
+            }
+        }
+
+        It 'returns a single object response as-is when it has no value property' {
+            InModuleScope Azure.DevOps.PSModule {
+                Mock Invoke-RestMethod { [PSCustomObject]@{ typeId = 'process-id'; name = 'Agile' } }
+
+                $result = @(Invoke-AdoRestMethod -Uri 'https://dev.azure.com/contoso/_apis/work/processes/process-id' -Version '7.1' -Method 'GET' -AllPages)
+
+                $result | Should -HaveCount 1
+                $result[0].name | Should -Be 'Agile'
+            }
+        }
+
+        It 'stops when the same continuation token is returned twice' {
+            InModuleScope Azure.DevOps.PSModule {
+                Mock Invoke-RestMethod { [PSCustomObject]@{ value = @('a'); continuationToken = 'same' } }
+                Mock Write-Warning {}
+
+                $result = @(Invoke-AdoRestMethod -Uri 'https://dev.azure.com/contoso/_apis/projects' -Version '7.1' -Method 'GET' -AllPages)
+
+                $result | Should -HaveCount 2
+                Should -Invoke Invoke-RestMethod -Exactly 2 -Scope It
+                Should -Invoke Write-Warning -Exactly 1 -Scope It
+            }
+        }
+
+        It 'retries a throttled request and honours the Retry-After header' {
+            InModuleScope Azure.DevOps.PSModule {
+                $script:attemptCount = 0
+
+                Mock Invoke-RestMethod {
+                    $script:attemptCount++
+
+                    if ($script:attemptCount -eq 1) {
+                        $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::TooManyRequests)
+                        $response.Headers.RetryAfter = [System.Net.Http.Headers.RetryConditionHeaderValue]::new([timespan]::FromSeconds(7))
+                        throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('Too many requests', $response)
+                    }
+
+                    [PSCustomObject]@{ id = 1 }
+                }
+
+                $result = Invoke-AdoRestMethod -Uri 'https://dev.azure.com/contoso/_apis/projects' -Version '7.1' -Method 'GET'
+
+                $result.id | Should -Be 1
+                Should -Invoke Invoke-RestMethod -Exactly 2 -Scope It
+                Should -Invoke Start-Sleep -Exactly 1 -Scope It -ParameterFilter { $Seconds -eq 7 }
+            }
+        }
+
+        It 'uses an exponential delay when no Retry-After header is returned' {
+            InModuleScope Azure.DevOps.PSModule {
+                Mock Invoke-RestMethod {
+                    $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::ServiceUnavailable)
+                    throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('Unavailable', $response)
+                }
+
+                { Invoke-AdoRestMethod -Uri 'https://dev.azure.com/contoso/_apis/projects' -Version '7.1' -Method 'GET' -MaximumRetryCount 2 -RetryIntervalSec 3 } | Should -Throw
+
+                Should -Invoke Invoke-RestMethod -Exactly 3 -Scope It
+                Should -Invoke Start-Sleep -Exactly 1 -Scope It -ParameterFilter { $Seconds -eq 3 }
+                Should -Invoke Start-Sleep -Exactly 1 -Scope It -ParameterFilter { $Seconds -eq 6 }
+            }
+        }
+
+        It 'does not retry a request that failed with <StatusCode> using <Method>' -ForEach @(
+            @{ StatusCode = 404; Method = 'GET' }
+            @{ StatusCode = 500; Method = 'POST' }
+        ) {
+            InModuleScope Azure.DevOps.PSModule -Parameters $_ {
+                param($StatusCode, $Method)
+
+                Mock Invoke-RestMethod {
+                    $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]$StatusCode)
+                    throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('Failed', $response)
+                }
+
+                { Invoke-AdoRestMethod -Uri 'https://dev.azure.com/contoso/_apis/projects' -Version '7.1' -Method $Method -Body ([PSCustomObject]@{ name = 'x' }) } | Should -Throw
+
+                Should -Invoke Invoke-RestMethod -Exactly 1 -Scope It
+                Should -Invoke Start-Sleep -Exactly 0 -Scope It
+            }
+        }
+
+        It 'converts a JSON response with keys that only differ in casing to a hashtable' {
+            InModuleScope Azure.DevOps.PSModule {
+                Mock Invoke-RestMethod { '{"id":1,"variables":{"Path":{"value":"a"},"path":{"value":"b"}}}' }
+
+                $result = Invoke-AdoRestMethod -Uri 'https://dev.azure.com/contoso/p/_apis/build/definitions/1' -Version '7.1' -Method 'GET'
+
+                $result | Should -BeOfType [System.Collections.IDictionary]
+                $result.id | Should -Be 1
+                $result.variables.Keys | Should -HaveCount 2
+            }
+        }
+
+        It 'rejects AllPages for methods other than GET' {
+            InModuleScope Azure.DevOps.PSModule {
+                Mock Invoke-RestMethod {}
+
+                { Invoke-AdoRestMethod -Uri 'https://dev.azure.com/contoso/_apis/projects' -Version '7.1' -Method 'POST' -AllPages } | Should -Throw '*GET*'
+                Should -Invoke Invoke-RestMethod -Exactly 0 -Scope It
             }
         }
     }
