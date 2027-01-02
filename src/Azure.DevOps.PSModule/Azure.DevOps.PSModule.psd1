@@ -113,6 +113,7 @@
         'Remove-AdoClassificationNode'
         'Remove-AdoDefault'
         'Remove-AdoEnvironment'
+        'Remove-AdoMembership'
         'Remove-AdoProject'
         'Remove-AdoRepository'
         'Remove-AdoServiceEndpoint'
